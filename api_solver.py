@@ -192,44 +192,68 @@ class TurnstileAPIServer:
         start_time = time.time()
 
         try:
+
             if self.debug:
+
                 logger.debug(f"Browser {index}: Starting Turnstile solve for URL: {url} with Sitekey: {sitekey} | Proxy: {proxy}")
-                logger.debug(f"Browser {index}: Setting up page data and route")
 
+            # REAL-PAGE MINT: no route interception. Load the actual target page so the
+            # widget runs in genuine page context (tokens minted on fake pages fail siteverify).
             url_with_slash = url + "/" if not url.endswith("/") else url
-            turnstile_div = f'<div class="cf-turnstile" style="background: white;" data-sitekey="{sitekey}"' + (f' data-action="{action}"' if action else '') + (f' data-cdata="{cdata}"' if cdata else '') + '></div>'
-            page_data = self.HTML_TEMPLATE.replace("<!-- cf turnstile -->", turnstile_div)
 
-            await page.route(url_with_slash, lambda route: route.fulfill(body=page_data, status=200))
-            await page.goto(url_with_slash)
+            await page.goto(url_with_slash, wait_until="domcontentloaded", timeout=30000)
 
             if self.debug:
-                logger.debug(f"Browser {index}: Setting up Turnstile widget dimensions")
 
-            await page.eval_on_selector("//div[@class='cf-turnstile']", "el => el.style.width = '70px'")
+                logger.debug(f"Browser {index}: Real page loaded — injecting widget")
+
+            # inject our own container and render explicitly with sitekey/action/cdata
+            # (explicit render skips relying on the page's own widget lifecycle)
+            await page.evaluate(
+                """(params) => {
+                    const d = document.createElement('div');
+                    d.className = 'cf-turnstile-injected';
+                    d.style.cssText = 'position:fixed;bottom:10px;right:10px;z-index:99999;';
+                    document.body.appendChild(d);
+                    window.__tsToken = '';
+                    const p = { sitekey: params.sitekey, callback: (t) => { window.__tsToken = t; } };
+                    if (params.action) p.action = params.action;
+                    if (params.cdata) p.cdata = params.cdata;
+                    const wait = () => window.turnstile
+                        ? window.turnstile.render(d, p)
+                        : new Promise(r => setTimeout(() => r(wait()), 200));
+                    return wait();
+                }""",
+                {"sitekey": sitekey, "action": action, "cdata": cdata},
+            )
 
             if self.debug:
+
                 logger.debug(f"Browser {index}: Starting Turnstile response retrieval loop")
 
-            for _ in range(15):
-                try:
-                    turnstile_check = await page.input_value("[name=cf-turnstile-response]", timeout=2000)
-                    if turnstile_check == "":
-                        if self.debug:
-                            logger.debug(f"Browser {index}: Attempt {_} - No Turnstile response yet")
-                        
-                        await page.locator("//div[@class='cf-turnstile']").click(timeout=1000)
-                        await asyncio.sleep(0.5)
-                    else:
-                        elapsed_time = round(time.time() - start_time, 3)
+            for _ in range(30):
 
-                        logger.success(f"Browser {index}: Successfully solved captcha - {COLORS.get('MAGENTA')}{turnstile_check[:10]}{COLORS.get('RESET')} in {COLORS.get('GREEN')}{elapsed_time}{COLORS.get('RESET')} Seconds")
+                turnstile_check = await page.evaluate("() => window.__tsToken || ''")
 
-                        self.results[task_id] = {"value": turnstile_check, "elapsed_time": elapsed_time}
-                        self._save_results()
-                        break
-                except:
-                    pass
+                if turnstile_check == "":
+
+                    if self.debug:
+
+                        logger.debug(f"Browser {index}: Attempt {_} - No Turnstile response yet")
+
+                    await asyncio.sleep(1)
+
+                else:
+
+                    elapsed_time = round(time.time() - start_time, 3)
+
+                    logger.success(f"Browser {index}: Successfully solved captcha - {COLORS.get('MAGENTA')}{turnstile_check[:10]}{COLORS.get('RESET')} in {COLORS.get('GREEN')}{elapsed_time}{COLORS.get('RESET')} Seconds")
+
+                    self.results[task_id] = {"value": turnstile_check, "elapsed_time": elapsed_time}
+
+                    self._save_results()
+
+                    break
 
             if self.results.get(task_id) == "CAPTCHA_NOT_READY":
                 elapsed_time = round(time.time() - start_time, 3)
