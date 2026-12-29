@@ -207,8 +207,8 @@ class TurnstileAPIServer:
 
                 logger.debug(f"Browser {index}: Real page loaded — injecting widget")
 
-            # inject our own container and render explicitly with sitekey/action/cdata
-            # (explicit render skips relying on the page's own widget lifecycle)
+              # inject our own container and render exactly like ezmaker's real widget:
+            # execution="execute" + appearance="interaction-only", then explicit execute()
             await page.evaluate(
                 """(params) => {
                     const d = document.createElement('div');
@@ -216,13 +216,24 @@ class TurnstileAPIServer:
                     d.style.cssText = 'position:fixed;bottom:10px;right:10px;z-index:99999;';
                     document.body.appendChild(d);
                     window.__tsToken = '';
-                    const p = { sitekey: params.sitekey, callback: (t) => { window.__tsToken = t; } };
+                    const p = {
+                        sitekey: params.sitekey,
+                        execution: 'execute',
+                        appearance: 'interaction-only',
+                        retry: 'never',
+                        callback: (t) => { window.__tsToken = t; },
+                    };
                     if (params.action) p.action = params.action;
                     if (params.cdata) p.cdata = params.cdata;
-                    const wait = () => window.turnstile
-                        ? window.turnstile.render(d, p)
-                        : new Promise(r => setTimeout(() => r(wait()), 200));
-                    return wait();
+                    return new Promise((resolve) => {
+                        const wait = () => {
+                            if (!window.turnstile) return setTimeout(wait, 200);
+                            window.turnstile.render(d, p);
+                            try { window.turnstile.execute(d); } catch (e) { /* non-interactive widgets may throw */ }
+                            resolve();
+                        };
+                        wait();
+                    });
                 }""",
                 {"sitekey": sitekey, "action": action, "cdata": cdata},
             )
